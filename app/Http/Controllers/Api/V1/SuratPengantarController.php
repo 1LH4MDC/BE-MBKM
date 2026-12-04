@@ -339,17 +339,20 @@ class SuratPengantarController extends Controller
 
     public function streamPdf(int $id, Request $request): Response
     {
-        $surat = SuratPengantar::with('mahasiswas')->findOrFail($id);
+        $surat = SuratPengantar::findOrFail($id);
         $mode = $request->query('mode', 'inline');
+        $filename = 'Surat-Pengantar-'.($surat->nomor_surat && $surat->nomor_surat !== '-' ? str_replace('/', '-', $surat->nomor_surat) : "id-{$surat->id}").'.pdf';
 
         if ($surat->file_pdf_path && Storage::disk('public')->exists($surat->file_pdf_path)) {
-            $content = Storage::disk('public')->get($surat->file_pdf_path);
-            $filename = 'Surat-Pengantar-'.($surat->nomor_surat && $surat->nomor_surat !== '-' ? str_replace('/', '-', $surat->nomor_surat) : "id-{$surat->id}").'.pdf';
+            $disposition = $mode === 'download' ? 'attachment' : 'inline';
 
-            return $this->pdfService->streamPdfContent($content, $filename, $mode);
+            return response()->file(Storage::disk('public')->path($surat->file_pdf_path), [
+                'Content-Type' => 'application/pdf',
+                'Content-Disposition' => "{$disposition}; filename=\"{$filename}\"",
+                'Cache-Control' => 'no-cache, private',
+            ])->setPrivate();
         }
 
-        $filename = 'Surat-Pengantar-'.($surat->nomor_surat && $surat->nomor_surat !== '-' ? str_replace('/', '-', $surat->nomor_surat) : "id-{$surat->id}").'.pdf';
         $content = $this->pdfService->generateDummyPdf(
             'SURAT PENGANTAR MAGANG MBKM FASILKOM',
             "Tujuan: {$surat->tujuan_instansi}"

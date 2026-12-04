@@ -11,6 +11,7 @@ use App\Models\PeriodeAkademik;
 use App\Models\ProgramStudi;
 use App\Models\Rkm;
 use App\Services\KuisionerPeriodService;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -20,28 +21,44 @@ class MasterDataController extends Controller
     public function __construct(private KuisionerPeriodService $kuisionerPeriodService) {}
     public function programStudi(): JsonResponse
     {
-        return response()->json([
-            'success' => true,
-            'data' => ProgramStudi::all(),
-        ]);
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_PROGRAM_STUDI,
+            'all',
+            fn () => [
+                'success' => true,
+                'data' => ProgramStudi::all(),
+            ]
+        );
+
+        return response()->json($payload);
     }
 
     public function periodeAkademik(): JsonResponse
     {
-        return response()->json([
-            'success' => true,
-            'data' => PeriodeAkademik::orderBy('id', 'desc')->get(),
-        ]);
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_PERIODE_AKADEMIK,
+            'all',
+            fn () => [
+                'success' => true,
+                'data' => PeriodeAkademik::orderBy('id', 'desc')->get(),
+            ]
+        );
+
+        return response()->json($payload);
     }
 
     public function periodeAktif(): JsonResponse
     {
-        $aktif = PeriodeAkademik::where('is_aktif', true)->first();
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_PERIODE_AKADEMIK,
+            'aktif',
+            fn () => [
+                'success' => true,
+                'data' => PeriodeAkademik::where('is_aktif', true)->first(),
+            ]
+        );
 
-        return response()->json([
-            'success' => true,
-            'data' => $aktif,
-        ]);
+        return response()->json($payload);
     }
 
     public function storePeriodeAkademik(Request $request): JsonResponse
@@ -55,7 +72,7 @@ class MasterDataController extends Controller
 
         $isAktif = (bool) ($data['is_aktif'] ?? $data['is_active'] ?? $request->input('is_active') ?? false);
 
-        return DB::transaction(function () use ($data, $isAktif) {
+        $response = DB::transaction(function () use ($data, $isAktif) {
             if ($isAktif) {
                 PeriodeAkademik::where('is_aktif', true)->update(['is_aktif' => false]);
             }
@@ -76,6 +93,10 @@ class MasterDataController extends Controller
                 'data' => $periode,
             ], 201);
         });
+
+        MasterDataCache::invalidatePeriode();
+
+        return $response;
     }
 
     public function updatePeriodeAkademik(int $id, Request $request): JsonResponse
@@ -93,7 +114,7 @@ class MasterDataController extends Controller
             ? (bool) $data['is_aktif']
             : (isset($data['is_active']) ? (bool) $data['is_active'] : $periode->is_aktif);
 
-        return DB::transaction(function () use ($periode, $data, $isAktif) {
+        $response = DB::transaction(function () use ($periode, $data, $isAktif) {
             if ($isAktif) {
                 PeriodeAkademik::where('id', '!=', $periode->id)
                     ->where('is_aktif', true)
@@ -116,6 +137,10 @@ class MasterDataController extends Controller
                 'data' => $periode->fresh(),
             ]);
         });
+
+        MasterDataCache::invalidatePeriode();
+
+        return $response;
     }
 
     public function aktifkanPeriodeAkademik(int $id): JsonResponse
@@ -131,6 +156,8 @@ class MasterDataController extends Controller
 
             $this->kuisionerPeriodService->ensurePeriodeInitialized($periode);
         });
+
+        MasterDataCache::invalidatePeriode();
 
         return response()->json([
             'success' => true,
@@ -160,6 +187,8 @@ class MasterDataController extends Controller
         }
 
         $periode->delete();
+
+        MasterDataCache::invalidatePeriode();
 
         return response()->json([
             'success' => true,

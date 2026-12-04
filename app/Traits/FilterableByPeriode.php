@@ -2,6 +2,7 @@
 
 namespace App\Traits;
 
+use App\Support\MasterDataCache;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 
@@ -22,33 +23,44 @@ trait FilterableByPeriode
         }
 
         $trimmed = trim((string) $rawTahun);
+        $periodeIds = MasterDataCache::resolvePeriodeIdsFromLabel($trimmed);
 
-        $parts = preg_split('/\s+/', $trimmed);
-        $tahun = $parts[0] ?? null;
-        $semester = $parts[1] ?? null;
+        if (empty($periodeIds)) {
+            return $query->whereRaw('1 = 0');
+        }
 
-        return $query->where(function (Builder $subQ) use ($tahun, $semester) {
-            if (method_exists($this, 'periodeAkademik')) {
-                $subQ->orWhereHas('periodeAkademik', function ($q) use ($tahun, $semester) {
-                    if ($tahun && $semester) {
-                        $q->where('tahun_ajaran', $tahun)->where('semester', $semester);
-                    } elseif ($tahun) {
-                        $q->where('tahun_ajaran', $tahun);
-                    }
-                });
-            }
+        $table = $this->getTable();
+        $hasPeriode = method_exists($this, 'periodeAkademik');
+        $hasPendaftaran = method_exists($this, 'pendaftaranMbkm');
 
-            if (method_exists($this, 'pendaftaranMbkm')) {
-                $subQ->orWhereHas('pendaftaranMbkm', function ($pq) use ($tahun, $semester) {
-                    $pq->whereHas('periodeAkademik', function ($q) use ($tahun, $semester) {
-                        if ($tahun && $semester) {
-                            $q->where('tahun_ajaran', $tahun)->where('semester', $semester);
-                        } elseif ($tahun) {
-                            $q->where('tahun_ajaran', $tahun);
-                        }
-                    });
-                });
-            }
-        });
+        if ($hasPeriode && ! $hasPendaftaran) {
+            return count($periodeIds) === 1
+                ? $query->where("{$table}.periode_akademik_id", $periodeIds[0])
+                : $query->whereIn("{$table}.periode_akademik_id", $periodeIds);
+        }
+
+        if (! $hasPeriode && $hasPendaftaran) {
+            return $query->whereHas('pendaftaranMbkm', function (Builder $pq) use ($periodeIds) {
+                if (count($periodeIds) === 1) {
+                    $pq->where('periode_akademik_id', $periodeIds[0]);
+                } else {
+                    $pq->whereIn('periode_akademik_id', $periodeIds);
+                }
+            });
+        }
+
+        if ($hasPeriode && $hasPendaftaran) {
+            return $query->where(function (Builder $subQ) use ($table, $periodeIds) {
+                if (count($periodeIds) === 1) {
+                    $subQ->where("{$table}.periode_akademik_id", $periodeIds[0])
+                        ->orWhereHas('pendaftaranMbkm', fn (Builder $pq) => $pq->where('periode_akademik_id', $periodeIds[0]));
+                } else {
+                    $subQ->whereIn("{$table}.periode_akademik_id", $periodeIds)
+                        ->orWhereHas('pendaftaranMbkm', fn (Builder $pq) => $pq->whereIn('periode_akademik_id', $periodeIds));
+                }
+            });
+        }
+
+        return $query;
     }
 }

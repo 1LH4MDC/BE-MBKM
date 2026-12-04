@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\CapstoneUjianTulis;
 use App\Models\KuisionerJawaban;
 use App\Models\KuisionerSesi;
+use App\Models\PaketKonversi;
 use App\Models\PendaftaranMbkm;
 use App\Models\PeriodeAkademik;
 use App\Models\User;
@@ -435,6 +436,8 @@ class CapstoneController extends Controller
             $search = trim((string) $request->input('search'));
             $query->where(function ($q) use ($search) {
                 $q->where('posisi_magang', 'like', "%{$search}%")
+                    ->orWhere('role_pilihan_1', 'like', "%{$search}%")
+                    ->orWhere('role_pilihan_2', 'like', "%{$search}%")
                     ->orWhereHas('user', fn ($u) => $u->where('nama', 'like', "%{$search}%")->orWhere('nim_nip', 'like', "%{$search}%"))
                     ->orWhereHas('user.mahasiswa', fn ($m) => $m->where('nim', 'like', "%{$search}%"))
                     ->orWhereHas('mitra', fn ($m) => $m->where('nama', 'like', "%{$search}%"))
@@ -734,14 +737,27 @@ class CapstoneController extends Controller
             $request->merge(['keputusan' => 'Diterima']);
         }
 
+        if (! $request->filled('role_penempatan') && $request->filled('posisi_penempatan')) {
+            $request->merge(['role_penempatan' => $request->input('posisi_penempatan')]);
+        }
+        if ($request->input('role_penempatan') === 'Lainnya' && $request->filled('role_penempatan_custom')) {
+            $request->merge(['role_penempatan' => trim((string) $request->input('role_penempatan_custom'))]);
+        }
+        if ($request->filled('role_penempatan')) {
+            $request->merge(['role_penempatan' => trim((string) $request->input('role_penempatan'))]);
+        }
+
         $data = $request->validate([
             'keputusan' => ['required', 'in:Diterima,Ditolak'],
             'mitra_id' => ['required_if:keputusan,Diterima', 'nullable', 'integer', 'exists:mitras,id'],
+            'role_penempatan' => ['required_if:keputusan,Diterima', 'nullable', 'string', 'max:100'],
             'nilai' => ['nullable', 'numeric', 'min:0', 'max:100'],
             'tanggal_ujian' => ['nullable', 'date'],
             'catatan' => ['nullable', 'string', 'max:1000', 'required_if:keputusan,Ditolak'],
             'link_wa_grup' => ['nullable', 'string', 'max:255', 'required_if:keputusan,Diterima', 'url'],
         ], [
+            'role_penempatan.required_if' => 'Role Penempatan Resmi wajib dipilih saat mahasiswa dinyatakan Diterima.',
+            'role_penempatan.max' => 'Role Penempatan Resmi maksimal 100 karakter.',
             'link_wa_grup.required_if' => 'Link WhatsApp Group Koordinasi RKM wajib diisi saat mahasiswa dinyatakan Diterima.',
             'link_wa_grup.url' => 'Tautan grup WhatsApp harus berupa URL yang valid (contoh: https://chat.whatsapp.com/...).',
         ]);
@@ -774,33 +790,52 @@ class CapstoneController extends Controller
         }
 
         $targetMitraId = (int) $data['mitra_id'];
+        $rolePenempatan = trim((string) $data['role_penempatan']);
 
-        return DB::transaction(function () use ($pendaftaran, $data, $submittedNilai, $targetMitraId, $user) {
+        $matchedPaket = PaketKonversi::where('program_studi_id', $pendaftaran->program_studi_id)
+            ->get()
+            ->first(fn ($p) => strcasecmp((string) $p->target_posisi, $rolePenempatan) === 0
+                || strcasecmp((string) $p->nama_paket, $rolePenempatan) === 0
+                || stripos((string) $p->target_posisi, $rolePenempatan) !== false
+                || stripos((string) $p->nama_paket, $rolePenempatan) !== false);
+        $isCustomRole = ! $matchedPaket;
+
+        return DB::transaction(function () use ($pendaftaran, $data, $submittedNilai, $targetMitraId, $rolePenempatan, $isCustomRole, $user) {
             CapstoneUjianTulis::updateOrCreate(
                 ['pendaftaran_mbkm_id' => $pendaftaran->id],
                 [
                     'nilai' => $submittedNilai,
                     'tanggal_ujian' => $data['tanggal_ujian'] ?? $pendaftaran->ujianTulis?->tanggal_ujian ?? now()->toDateString(),
                     'catatan' => $data['catatan'] ?? $pendaftaran->ujianTulis?->catatan,
+                    'role_penempatan' => $rolePenempatan,
                     'diinput_oleh' => $pendaftaran->ujianTulis?->diinput_oleh ?? $user->id,
                     'ditempatkan_oleh' => $user->id,
                     'ditempatkan_at' => now(),
                 ]
             );
 
-            $pendaftaran->update([
+            $pendaftaranUpdate = [
                 'mitra_id' => $targetMitraId,
+                'posisi_magang' => $rolePenempatan,
+                'is_custom_role' => $isCustomRole,
                 'tahap_capstone' => 'diterima',
                 'status' => 'Terverifikasi',
                 'link_wa_grup' => $data['link_wa_grup'] ?? $pendaftaran->link_wa_grup,
                 'catatan' => $data['catatan'] ?? $pendaftaran->catatan,
                 'verified_by' => $user->id,
                 'verified_at' => now(),
-            ]);
+            ];
+
+            // Simpan role lama ke role_pilihan_1 untuk data Capstone lama sebelum posisi_magang diubah ke role penempatan resmi
+            if (empty($pendaftaran->getRawOriginal('role_pilihan_1')) && ! empty($pendaftaran->getRawOriginal('posisi_magang'))) {
+                $pendaftaranUpdate['role_pilihan_1'] = $pendaftaran->getRawOriginal('posisi_magang');
+            }
+
+            $pendaftaran->update($pendaftaranUpdate);
 
             return response()->json([
                 'success' => true,
-                'message' => 'Mahasiswa berhasil diterima dan ditempatkan pada mitra Capstone.',
+                'message' => 'Mahasiswa berhasil diterima dan ditempatkan pada mitra serta role Capstone resmi.',
                 'data' => $pendaftaran->fresh(['programStudi', 'mitra', 'periodeAkademik', 'pilihanMitras.mitra', 'ujianTulis', 'rkm']),
             ]);
         });
@@ -868,6 +903,7 @@ class CapstoneController extends Controller
             'rkm',
             'periodeAkademik',
             'pilihanMitras.mitra',
+            'ujianTulis',
         ])
             ->withCount('bimbingans');
 
@@ -906,6 +942,9 @@ class CapstoneController extends Controller
                 'mitra_penempatan' => $mitraNama,
                 'pilihan_mitras' => $p->pilihanMitras,
                 'posisi_magang' => $p->posisi_magang,
+                'role_pilihan_1' => $p->role_pilihan_1,
+                'role_pilihan_2' => $p->role_pilihan_2,
+                'role_penempatan' => $p->role_penempatan,
                 'tahun_ajaran' => $p->tahun_ajaran ?: ($p->periodeAkademik?->nama_lengkap ?? ''),
                 'periode_akademik_id' => $p->periode_akademik_id,
                 'status_pendaftaran' => $p->status,
@@ -1054,6 +1093,7 @@ class CapstoneController extends Controller
             'dpl',
             'penilaianDpl.mataKuliahs',
             'periodeAkademik',
+            'ujianTulis',
             'rkm.items',
         ])
             ->withCount('bimbingans')
@@ -1073,6 +1113,8 @@ class CapstoneController extends Controller
             $search = trim($request->input('search'));
             $query->where(function ($q) use ($search) {
                 $q->where('posisi_magang', 'like', "%{$search}%")
+                    ->orWhere('role_pilihan_1', 'like', "%{$search}%")
+                    ->orWhere('role_pilihan_2', 'like', "%{$search}%")
                     ->orWhereHas('user', fn ($u) => $u->where('nama', 'like', "%{$search}%")->orWhere('nim_nip', 'like', "%{$search}%"))
                     ->orWhereHas('user.mahasiswa', fn ($m) => $m->where('nim', 'like', "%{$search}%"))
                     ->orWhereHas('mitra', fn ($mq) => $mq->where('nama', 'like', "%{$search}%"))
@@ -1093,6 +1135,9 @@ class CapstoneController extends Controller
                 'program_studi' => $p->programStudi?->nama ?? 'Teknologi Informasi',
                 'mitra_magang' => $p->mitra?->nama ?? '-',
                 'posisi_magang' => $p->posisi_magang ?? '-',
+                'role_pilihan_1' => $p->role_pilihan_1,
+                'role_pilihan_2' => $p->role_pilihan_2,
+                'role_penempatan' => $p->role_penempatan,
                 'tahun_ajaran' => $p->tahun_ajaran,
                 'periode_akademik_id' => $p->periode_akademik_id,
                 'dpl' => $p->dpl?->nama ?? '-',
@@ -1163,6 +1208,9 @@ class CapstoneController extends Controller
                 'program_studi' => $pendaftaran->programStudi?->nama ?? 'Teknologi Informasi',
                 'mitra_magang' => $pendaftaran->mitra?->nama ?? '-',
                 'posisi_magang' => $pendaftaran->posisi_magang ?? '-',
+                'role_pilihan_1' => $pendaftaran->role_pilihan_1,
+                'role_pilihan_2' => $pendaftaran->role_pilihan_2,
+                'role_penempatan' => $pendaftaran->role_penempatan,
                 'tahun_ajaran' => $pendaftaran->tahun_ajaran,
                 'periode_akademik_id' => $pendaftaran->periode_akademik_id,
                 'dpl' => [

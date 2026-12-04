@@ -30,6 +30,8 @@ class PendaftaranMbkm extends Model
         'program_studi_id',
         'mitra_id',
         'posisi_magang',
+        'role_pilihan_1',
+        'role_pilihan_2',
         'is_custom_role',
         'periode_akademik_id',
         'transkrip_file_name',
@@ -72,6 +74,8 @@ class PendaftaranMbkm extends Model
         'is_plotted_pic',
         'is_plotted_dpl_penguji',
         'sudah_isi_kuisioner',
+        'role_penempatan',
+        'transkrip_url',
         'portofolio_url',
         'lampiran_revisi_url',
         'lampiran_revisi_name',
@@ -193,6 +197,59 @@ class PendaftaranMbkm extends Model
     public function scopeCapstone($query)
     {
         return $query->where('jenis_pendaftaran', 'capstone');
+    }
+
+    public function toArray(): array
+    {
+        $array = parent::toArray();
+
+        if ($this->isCapstone() && empty($array['role_pilihan_1'])) {
+            $array['role_pilihan_1'] = $this->attributes['posisi_magang'] ?? null;
+        }
+
+        return $array;
+    }
+
+    public function getRolePilihan1Attribute($value = null): ?string
+    {
+        if (! empty($value)) {
+            return $value;
+        }
+
+        if ($this->isCapstone()) {
+            return $this->attributes['posisi_magang'] ?? null;
+        }
+
+        return null;
+    }
+
+    public function getRolePenempatanAttribute(): ?string
+    {
+        if (! $this->isCapstone()) {
+            return null;
+        }
+
+        if ($this->relationLoaded('ujianTulis')) {
+            $fromUjian = $this->ujianTulis?->getRawOriginal('role_penempatan');
+            if (! empty($fromUjian)) {
+                return $fromUjian;
+            }
+        }
+
+        if ($this->tahap_capstone === 'diterima' || $this->status === 'Terverifikasi') {
+            return $this->attributes['posisi_magang'] ?? null;
+        }
+
+        return null;
+    }
+
+    public function getTranskripUrlAttribute(): ?string
+    {
+        if (empty($this->transkrip_file_path) && empty($this->transkrip_file_name)) {
+            return null;
+        }
+
+        return $this->id ? url("/api/v1/pendaftaran-mbkm/{$this->id}/file/transkrip") : null;
     }
 
     public function getPortofolioUrlAttribute(): ?string

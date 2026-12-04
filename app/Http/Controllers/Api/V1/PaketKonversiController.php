@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\MataKuliah;
 use App\Models\PaketKonversi;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -13,46 +14,69 @@ class PaketKonversiController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $query = PaketKonversi::with(['programStudi', 'mataKuliahs.cpmks.cpl']);
-
-        if ($request->filled('program_studi_id') || $request->filled('prodi_id')) {
-            $query->where('program_studi_id', $request->input('program_studi_id') ?? $request->input('prodi_id'));
-        } elseif ($request->filled('prodi') && ! in_array($request->input('prodi'), ['Semua', 'Semua Prodi'], true)) {
-            $prodi = $request->input('prodi');
-            $query->whereHas('programStudi', function ($p) use ($prodi) {
-                $p->where('nama', $prodi)->orWhere('kode', $prodi);
-            });
-        }
-
-        $query->orderBy('id', 'asc');
-
         $shouldPaginate = ($request->has('page') || $request->has('per_page') || $request->input('paginate') === 'true')
             && $request->input('paginate') !== 'false'
             && ! $request->boolean('all');
 
-        if (! $shouldPaginate) {
-            return response()->json([
-                'success' => true,
-                'data' => $query->get(),
-                'pagination' => null,
-            ]);
-        }
+        $programStudiId = ($request->filled('program_studi_id') || $request->filled('prodi_id'))
+            ? (string) ($request->input('program_studi_id') ?? $request->input('prodi_id'))
+            : null;
+        $prodi = ($programStudiId === null && $request->filled('prodi') && ! in_array($request->input('prodi'), ['Semua', 'Semua Prodi'], true))
+            ? (string) $request->input('prodi')
+            : null;
+        $perPage = $shouldPaginate ? min(max((int) $request->input('per_page', 10), 1), 100) : null;
+        $page = $shouldPaginate ? max(1, (int) $request->input('page', 1)) : null;
 
-        $perPage = min(max((int) $request->input('per_page', 10), 1), 100);
-        $paginator = $query->paginate($perPage);
-
-        return response()->json([
-            'success' => true,
-            'data' => $paginator->items(),
-            'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'from' => $paginator->firstItem(),
-                'to' => $paginator->lastItem(),
-            ],
+        $suffix = MasterDataCache::suffixFromParams([
+            'program_studi_id' => $programStudiId,
+            'prodi' => $prodi,
+            'paginate' => $shouldPaginate,
+            'per_page' => $perPage,
+            'page' => $page,
         ]);
+
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_PAKET_KONVERSI,
+            $suffix,
+            function () use ($programStudiId, $prodi, $shouldPaginate, $perPage, $page) {
+                $query = PaketKonversi::with(['programStudi', 'mataKuliahs.cpmks.cpl']);
+
+                if ($programStudiId !== null) {
+                    $query->where('program_studi_id', $programStudiId);
+                } elseif ($prodi !== null) {
+                    $query->whereHas('programStudi', function ($p) use ($prodi) {
+                        $p->where('nama', $prodi)->orWhere('kode', $prodi);
+                    });
+                }
+
+                $query->orderBy('id', 'asc');
+
+                if (! $shouldPaginate) {
+                    return [
+                        'success' => true,
+                        'data' => $query->get(),
+                        'pagination' => null,
+                    ];
+                }
+
+                $paginator = $query->paginate($perPage, ['*'], 'page', $page);
+
+                return [
+                    'success' => true,
+                    'data' => $paginator->items(),
+                    'pagination' => [
+                        'current_page' => $paginator->currentPage(),
+                        'last_page' => $paginator->lastPage(),
+                        'per_page' => $paginator->perPage(),
+                        'total' => $paginator->total(),
+                        'from' => $paginator->firstItem(),
+                        'to' => $paginator->lastItem(),
+                    ],
+                ];
+            }
+        );
+
+        return response()->json($payload);
     }
 
     public function show(int $id): JsonResponse
@@ -90,7 +114,7 @@ class PaketKonversiController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($data) {
+        $response = DB::transaction(function () use ($data) {
             $paket = PaketKonversi::create([
                 'nama_paket' => strtoupper(trim($data['nama_paket'])),
                 'program_studi_id' => $data['program_studi_id'],
@@ -109,6 +133,10 @@ class PaketKonversiController extends Controller
                 'data' => $paket->load(['programStudi', 'mataKuliahs']),
             ], 201);
         });
+
+        MasterDataCache::invalidatePaketKonversi();
+
+        return $response;
     }
 
     public function update(int $id, Request $request): JsonResponse
@@ -135,7 +163,7 @@ class PaketKonversiController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($paket, $data) {
+        $response = DB::transaction(function () use ($paket, $data) {
             $paket->update([
                 'nama_paket' => strtoupper(trim($data['nama_paket'])),
                 'program_studi_id' => $data['program_studi_id'],
@@ -154,6 +182,10 @@ class PaketKonversiController extends Controller
                 'data' => $paket->load(['programStudi', 'mataKuliahs']),
             ]);
         });
+
+        MasterDataCache::invalidatePaketKonversi();
+
+        return $response;
     }
 
     public function destroy(int $id): JsonResponse
@@ -169,6 +201,8 @@ class PaketKonversiController extends Controller
         }
 
         $paket->delete();
+
+        MasterDataCache::invalidatePaketKonversi();
 
         return response()->json([
             'success' => true,

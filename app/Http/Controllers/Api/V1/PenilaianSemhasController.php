@@ -376,6 +376,8 @@ class PenilaianSemhasController extends Controller
 
         $rataRataTotal = count($totalScores) > 0 ? round(array_sum($totalScores) / count($totalScores), 2) : 0;
 
+        $tanggalPenilaian = now('Asia/Jakarta')->toDateString();
+
         $penilaian = DB::transaction(function () use (
             $pendaftaran,
             $user,
@@ -384,23 +386,20 @@ class PenilaianSemhasController extends Controller
             $slide,
             $presentasi,
             $tanyaJawab,
-            $nilaiPresentasi,
-            $rataRataTotal
+            $tanggalPenilaian
         ) {
-            if (array_key_exists('jadwal_tanggal', $validated)) {
-                $semhasRecord = PengajuanSemhas::firstOrCreate(
-                    ['pendaftaran_mbkm_id' => $pendaftaran->id],
-                    ['periode_akademik_id' => $pendaftaran->periode_akademik_id]
-                );
-                $semhasRecord->update([
-                    'jadwal_tanggal' => $validated['jadwal_tanggal'],
-                ]);
-            }
+            $semhasRecord = PengajuanSemhas::firstOrCreate(
+                ['pendaftaran_mbkm_id' => $pendaftaran->id],
+                ['periode_akademik_id' => $pendaftaran->periode_akademik_id]
+            );
+            $semhasRecord->update([
+                'jadwal_tanggal' => $tanggalPenilaian,
+            ]);
 
             $record = PenilaianSemhas::updateOrCreate(
                 ['pendaftaran_mbkm_id' => $pendaftaran->id],
                 [
-                    'pengajuan_semhas_id' => $pendaftaran->pengajuanSemhas?->id ?? ($semhasRecord->id ?? null),
+                    'pengajuan_semhas_id' => $semhasRecord->id,
                     'periode_akademik_id' => $pendaftaran->periode_akademik_id,
                     'penguji_id' => $user->id,
                     'nilai_kelengkapan_laporan' => $laporan,
@@ -441,6 +440,7 @@ class PenilaianSemhasController extends Controller
             'message' => 'Penilaian Seminar Hasil berhasil disimpan.',
             'data' => [
                 'id' => $penilaian->id,
+                'jadwal_tanggal' => $tanggalPenilaian,
                 'nilai_presentasi' => $penilaian->nilai_presentasi,
                 'rata_rata_nilai_total' => $penilaian->rata_rata_nilai_total,
                 'mata_kuliahs' => $penilaian->mataKuliahs->map(fn ($mk) => [

@@ -9,6 +9,7 @@ use App\Models\PendaftaranMbkm;
 use App\Models\PeriodeAkademik;
 use App\Models\ProgramStudi;
 use App\Services\PdfDocumentService;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -69,6 +70,8 @@ class PendaftaranMbkmController extends Controller
             $search = $request->input('search');
             $query->where(function ($q) use ($search) {
                 $q->where('posisi_magang', 'like', "%{$search}%")
+                    ->orWhere('role_pilihan_1', 'like', "%{$search}%")
+                    ->orWhere('role_pilihan_2', 'like', "%{$search}%")
                     ->orWhereHas('user', fn ($u) => $u->where('nama', 'like', "%{$search}%")->orWhere('nim_nip', 'like', "%{$search}%"))
                     ->orWhereHas('user.mahasiswa', fn ($m) => $m->where('nim', 'like', "%{$search}%"))
                     ->orWhereHas('mitra', fn ($m) => $m->where('nama', 'like', "%{$search}%"));
@@ -309,40 +312,99 @@ class PendaftaranMbkmController extends Controller
                 }
             }
 
+            if (! $request->filled('role_pilihan_1') && $request->filled('pilihan_role_1')) {
+                $request->merge(['role_pilihan_1' => $request->input('pilihan_role_1')]);
+            }
+            if (! $request->filled('role_pilihan_2') && $request->filled('pilihan_role_2')) {
+                $request->merge(['role_pilihan_2' => $request->input('pilihan_role_2')]);
+            }
+            if (is_array($request->input('role_pilihans'))) {
+                $arrRoles = array_values($request->input('role_pilihans'));
+                if (! $request->filled('role_pilihan_1') && isset($arrRoles[0])) {
+                    $request->merge(['role_pilihan_1' => $arrRoles[0]]);
+                }
+                if (! $request->filled('role_pilihan_2') && isset($arrRoles[1])) {
+                    $request->merge(['role_pilihan_2' => $arrRoles[1]]);
+                }
+            }
+
+            if ($request->input('role_pilihan_1') === 'Lainnya' && $request->filled('role_pilihan_1_custom')) {
+                $request->merge([
+                    'role_pilihan_1' => trim((string) $request->input('role_pilihan_1_custom')),
+                    'is_custom_role' => true,
+                ]);
+            }
+            if ($request->input('role_pilihan_2') === 'Lainnya' && $request->filled('role_pilihan_2_custom')) {
+                $request->merge([
+                    'role_pilihan_2' => trim((string) $request->input('role_pilihan_2_custom')),
+                ]);
+            }
+            if ($request->filled('role_pilihan_1')) {
+                $request->merge(['role_pilihan_1' => trim((string) $request->input('role_pilihan_1'))]);
+            }
+            if ($request->filled('role_pilihan_2')) {
+                $request->merge(['role_pilihan_2' => trim((string) $request->input('role_pilihan_2'))]);
+            }
+
             $hasExistingPortofolio = $isUpdate && ! empty($existing?->portofolio_file_path);
+            $hasExistingTranskrip = $isUpdate && ! empty($existing?->transkrip_file_path);
 
             $data = $request->validate([
                 'nama_lengkap' => ['nullable', 'string', 'max:150'],
                 'nim' => ['nullable', 'string', 'max:30'],
                 'program_studi_id' => ['required', 'exists:program_studis,id'],
-                'posisi_magang' => ['required', 'string', 'max:100'],
+                'role_pilihan_1' => ['required', 'string', 'max:100'],
+                'role_pilihan_2' => ['required', 'string', 'max:100'],
                 'is_custom_role' => ['nullable', 'boolean'],
                 'mitra_pilihan_1_id' => ['required', 'integer', 'exists:mitras,id'],
                 'mitra_pilihan_2_id' => ['required', 'integer', 'exists:mitras,id', 'different:mitra_pilihan_1_id'],
+                'transkrip_file' => [$hasExistingTranskrip ? 'nullable' : 'required', 'file', 'mimes:pdf', 'max:5120'],
                 'portofolio_file' => [$hasExistingPortofolio ? 'nullable' : 'required', 'file', 'mimes:pdf', 'max:5120'],
             ], [
+                'role_pilihan_1.required' => 'Role Pilihan 1 wajib dipilih.',
+                'role_pilihan_1.max' => 'Role Pilihan 1 maksimal 100 karakter.',
+                'role_pilihan_2.required' => 'Role Pilihan 2 wajib dipilih.',
+                'role_pilihan_2.max' => 'Role Pilihan 2 maksimal 100 karakter.',
                 'mitra_pilihan_1_id.required' => 'Mitra Pilihan 1 wajib dipilih.',
                 'mitra_pilihan_2_id.required' => 'Mitra Pilihan 2 wajib dipilih.',
                 'mitra_pilihan_2_id.different' => 'Mitra Pilihan 1 dan Mitra Pilihan 2 tidak boleh sama.',
+                'transkrip_file.required' => 'Berkas Transkrip Nilai (PDF) wajib diunggah untuk pendaftaran Capstone.',
+                'transkrip_file.max' => 'Ukuran berkas transkrip maksimal 5 MB.',
+                'transkrip_file.mimes' => 'Berkas transkrip harus berformat PDF.',
                 'portofolio_file.required' => 'Berkas Portofolio (PDF) wajib diunggah untuk pendaftaran Capstone.',
                 'portofolio_file.max' => 'Ukuran berkas portofolio maksimal 5 MB.',
                 'portofolio_file.mimes' => 'Berkas portofolio harus berformat PDF.',
             ]);
 
+            $rolePilihan1 = trim($data['role_pilihan_1']);
+            $rolePilihan2 = trim($data['role_pilihan_2']);
+
             $isCustomRole = $request->boolean('is_custom_role');
             if (! $request->has('is_custom_role')) {
-                $posisi = trim($data['posisi_magang']);
                 $matchedPaket = PaketKonversi::where('program_studi_id', $data['program_studi_id'])
                     ->get()
-                    ->first(fn ($p) => strcasecmp((string) $p->target_posisi, $posisi) === 0
-                        || strcasecmp((string) $p->nama_paket, $posisi) === 0
-                        || stripos((string) $p->target_posisi, $posisi) !== false
-                        || stripos((string) $p->nama_paket, $posisi) !== false);
+                    ->first(fn ($p) => strcasecmp((string) $p->target_posisi, $rolePilihan1) === 0
+                        || strcasecmp((string) $p->nama_paket, $rolePilihan1) === 0
+                        || stripos((string) $p->target_posisi, $rolePilihan1) !== false
+                        || stripos((string) $p->nama_paket, $rolePilihan1) !== false);
                 $isCustomRole = ! $matchedPaket;
             }
 
             $nim = ! empty($data['nim']) ? $data['nim'] : ($user->nim_nip ?? $user->mahasiswa?->nim ?? 'MHS-'.$user->id);
             $slugPeriode = Str::slug($periodeAktif->tahun_ajaran.'-'.$periodeAktif->semester);
+
+            $transkripName = $existing?->transkrip_file_name;
+            $transkripPath = $existing?->transkrip_file_path;
+            $transkripSize = $existing?->transkrip_file_size;
+
+            if ($request->hasFile('transkrip_file')) {
+                $transkrip = $request->file('transkrip_file');
+                $transkripName = $transkrip->getClientOriginalName();
+                $storedTranskripName = 'transkrip-'.time().'-'.Str::slug(pathinfo($transkripName, PATHINFO_FILENAME)).'.pdf';
+                $transkripPath = "pendaftaran/{$nim}/{$slugPeriode}/{$storedTranskripName}";
+                Storage::disk('local')->putFileAs("pendaftaran/{$nim}/{$slugPeriode}", $transkrip, $storedTranskripName);
+                $transkripSize = number_format($transkrip->getSize() / 1024, 1).' KB';
+            }
 
             $portofolioName = $existing?->portofolio_file_name;
             $portofolioPath = $existing?->portofolio_file_path;
@@ -361,7 +423,12 @@ class PendaftaranMbkmController extends Controller
                 $user,
                 $periodeAktif,
                 $data,
+                $rolePilihan1,
+                $rolePilihan2,
                 $isCustomRole,
+                $transkripName,
+                $transkripPath,
+                $transkripSize,
                 $portofolioName,
                 $portofolioPath,
                 $portofolioSize
@@ -376,8 +443,13 @@ class PendaftaranMbkmController extends Controller
                         'tahap_capstone' => 'seleksi_portofolio',
                         'program_studi_id' => $data['program_studi_id'],
                         'mitra_id' => null,
-                        'posisi_magang' => $data['posisi_magang'],
+                        'posisi_magang' => $rolePilihan1,
+                        'role_pilihan_1' => $rolePilihan1,
+                        'role_pilihan_2' => $rolePilihan2,
                         'is_custom_role' => $isCustomRole,
+                        'transkrip_file_name' => $transkripName,
+                        'transkrip_file_path' => $transkripPath,
+                        'transkrip_file_size' => $transkripSize,
                         'portofolio_file_name' => $portofolioName,
                         'portofolio_file_path' => $portofolioPath,
                         'portofolio_file_size' => $portofolioSize,
@@ -401,7 +473,7 @@ class PendaftaranMbkmController extends Controller
             $pendaftaran->load(['programStudi', 'mitra', 'periodeAkademik', 'picVerifikator', 'dpl', 'pengujiSemhas', 'pilihanMitras.mitra', 'ujianTulis', 'rkm']);
 
             $message = $isUpdate
-                ? 'Perbaikan berkas portofolio Capstone berhasil disimpan dan diajukan kembali.'
+                ? 'Perbaikan berkas pendaftaran Capstone berhasil disimpan dan diajukan kembali.'
                 : 'Pendaftaran Capstone berhasil diajukan. Menunggu seleksi portofolio oleh Tim Capstone.';
 
             return response()->json([
@@ -488,6 +560,9 @@ class PendaftaranMbkmController extends Controller
                 ['nama' => trim($data['mitra_magang_text'])],
                 ['alamat' => '-', 'kontak' => '-']
             );
+            if ($mitraModel->wasRecentlyCreated) {
+                MasterDataCache::invalidateMitra();
+            }
             $mitraId = $mitraModel->id;
         }
 
@@ -535,16 +610,28 @@ class PendaftaranMbkmController extends Controller
     {
         $pendaftaran = PendaftaranMbkm::findOrFail($id);
         $mode = $request->query('mode', 'inline');
+        $disposition = $mode === 'download' ? 'attachment' : 'inline';
 
         if ($jenis === 'transkrip') {
             $path = $pendaftaran->transkrip_file_path;
-            $filename = $pendaftaran->transkrip_file_name;
+            $filename = $pendaftaran->transkrip_file_name ?: 'Transkrip.pdf';
             $title = 'Transkrip Nilai - '.$pendaftaran->nama_lengkap;
             if ($path && Storage::disk('local')->exists($path)) {
-                $content = Storage::disk('local')->get($path);
-            } else {
-                $content = $this->pdfService->generateDummyPdf($title);
+                return response()->file(Storage::disk('local')->path($path), [
+                    'Content-Type' => 'application/pdf',
+                    'Content-Disposition' => "{$disposition}; filename=\"{$filename}\"",
+                    'Cache-Control' => 'no-cache, private',
+                ])->setPrivate();
             }
+
+            if ($pendaftaran->isCapstone() && empty($path) && empty($pendaftaran->transkrip_file_name)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Berkas transkrip nilai tidak tersedia untuk pendaftaran Capstone ini.',
+                ], 404);
+            }
+
+            $content = $this->pdfService->generateDummyPdf($title);
 
             return $this->pdfService->streamPdfContent($content, $filename, $mode);
         }
@@ -554,10 +641,14 @@ class PendaftaranMbkmController extends Controller
             $filename = $pendaftaran->loa_file_name ?: 'LoA.pdf';
             $title = 'Letter of Acceptance - '.$pendaftaran->nama_lengkap;
             if ($path && Storage::disk('local')->exists($path)) {
-                $content = Storage::disk('local')->get($path);
-            } else {
-                $content = $this->pdfService->generateDummyPdf($title);
+                return response()->file(Storage::disk('local')->path($path), [
+                    'Content-Type' => 'application/pdf',
+                    'Content-Disposition' => "{$disposition}; filename=\"{$filename}\"",
+                    'Cache-Control' => 'no-cache, private',
+                ])->setPrivate();
             }
+
+            $content = $this->pdfService->generateDummyPdf($title);
 
             return $this->pdfService->streamPdfContent($content, $filename, $mode);
         }
@@ -567,10 +658,14 @@ class PendaftaranMbkmController extends Controller
             $filename = $pendaftaran->portofolio_file_name ?: 'Portofolio_Capstone.pdf';
             $title = 'Portofolio Capstone - '.$pendaftaran->nama_lengkap;
             if ($path && Storage::disk('local')->exists($path)) {
-                $content = Storage::disk('local')->get($path);
-            } else {
-                $content = $this->pdfService->generateDummyPdf($title);
+                return response()->file(Storage::disk('local')->path($path), [
+                    'Content-Type' => 'application/pdf',
+                    'Content-Disposition' => "{$disposition}; filename=\"{$filename}\"",
+                    'Cache-Control' => 'no-cache, private',
+                ])->setPrivate();
             }
+
+            $content = $this->pdfService->generateDummyPdf($title);
 
             return $this->pdfService->streamPdfContent($content, $filename, $mode);
         }
@@ -581,14 +676,13 @@ class PendaftaranMbkmController extends Controller
                 return response()->json(['success' => false, 'message' => 'Berkas lampiran revisi tidak ditemukan.'], 404);
             }
 
-            $content = Storage::disk('public')->get($path);
             $mimeType = Storage::disk('public')->mimeType($path) ?: 'application/octet-stream';
             $filename = basename($path);
 
-            return response($content, 200, [
+            return response()->file(Storage::disk('public')->path($path), [
                 'Content-Type' => $mimeType,
-                'Content-Disposition' => ($mode === 'download' ? 'attachment' : 'inline').'; filename="'.$filename.'"',
-            ]);
+                'Content-Disposition' => "{$disposition}; filename=\"{$filename}\"",
+            ])->setPrivate();
         }
 
         return response()->json(['success' => false, 'message' => 'Jenis berkas tidak valid.'], 400);

@@ -9,6 +9,7 @@ use App\Models\PendaftaranMbkm;
 use App\Models\Rkm;
 use App\Models\RkmJobdesk;
 use App\Models\RkmMataKuliah;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -112,7 +113,13 @@ class RkmController extends Controller
     public function myRkm(Request $request): JsonResponse
     {
         $user = $request->user();
-        $periodeAktif = \App\Models\PeriodeAkademik::where('is_aktif', true)->first();
+        $periodeAktif = null;
+        foreach (MasterDataCache::getPeriodeLookup() as $row) {
+            if ($row['is_aktif']) {
+                $periodeAktif = $row;
+                break;
+            }
+        }
 
         $pendaftaran = $this->getPendaftaranMahasiswa($request, ['programStudi', 'mitra', 'picVerifikator', 'periodeAkademik']);
 
@@ -124,7 +131,7 @@ class RkmController extends Controller
                     'status' => 'Belum Mendaftar',
                     'total_sks' => 0,
                     'is_archived' => false,
-                    'tahun_ajaran' => $periodeAktif?->nama_lengkap ?? '',
+                    'tahun_ajaran' => $periodeAktif ? "{$periodeAktif['tahun_ajaran']} {$periodeAktif['semester']}" : '',
                     'items' => [],
                     'pendaftaran' => null,
                     'riwayat_rkm' => [],
@@ -133,13 +140,13 @@ class RkmController extends Controller
         }
 
         $pendaftaranData = $this->formatPendaftaran($pendaftaran);
-        $isArchived = $periodeAktif ? ((int) $pendaftaran->periode_akademik_id !== (int) $periodeAktif->id) : false;
+        $isArchived = $periodeAktif ? ((int) $pendaftaran->periode_akademik_id !== (int) $periodeAktif['id']) : false;
 
         $rkm = Rkm::with(['items.jobdesks' => fn ($q) => $q->orderBy('urutan')])
             ->where('pendaftaran_mbkm_id', $pendaftaran->id)
             ->first();
 
-        $riwayatRkm = Rkm::with(['pendaftaranMbkm.periodeAkademik'])
+        $riwayatRkm = Rkm::with(['pendaftaranMbkm' => fn ($q) => $q->without(['user.mahasiswa', 'user', 'mitra'])->with('periodeAkademik')])
             ->where('user_id', $user->id)
             ->where('pendaftaran_mbkm_id', '!=', $pendaftaran->id)
             ->orderBy('id', 'desc')
@@ -478,8 +485,30 @@ class RkmController extends Controller
     {
         $user = $request->user();
 
+        $hasExplicitTahunAjaran = ! $request->filled('pendaftaran_id')
+            && ! $request->filled('periode_id')
+            && ! $request->filled('periode_akademik_id')
+            && $request->filled('tahun_ajaran')
+            && ! in_array(strtolower(trim((string) $request->input('tahun_ajaran'))), ['semua', 'semua tahun ajaran', 'all'], true);
+
+        $preloaded = $request->attributes->get('verified_pendaftaran');
+        $usedActiveFallback = (bool) $request->attributes->get('verified_pendaftaran_is_active_fallback', false);
+
+        if ($preloaded instanceof PendaftaranMbkm
+            && (int) $preloaded->user_id === (int) $user->id
+            && ! $hasExplicitTahunAjaran
+            && ! $usedActiveFallback
+        ) {
+            if (! empty($with)) {
+                $preloaded->loadMissing($with);
+            }
+
+            return $preloaded;
+        }
+
         if ($request->filled('pendaftaran_id')) {
-            $query = PendaftaranMbkm::where('user_id', $user->id)
+            $query = PendaftaranMbkm::without(['user.mahasiswa', 'user', 'mitra'])
+                ->where('user_id', $user->id)
                 ->where('id', $request->input('pendaftaran_id'));
             if (! empty($with)) {
                 $query->with($with);
@@ -489,24 +518,14 @@ class RkmController extends Controller
         }
 
         $targetPeriodeId = $request->input('periode_id') ?? $request->input('periode_akademik_id');
-        if (! $targetPeriodeId && $request->filled('tahun_ajaran')) {
-            $rawTa = trim((string) $request->input('tahun_ajaran'));
-            if (! in_array(strtolower($rawTa), ['semua', 'semua tahun ajaran', 'all'], true)) {
-                $parts = preg_split('/\s+/', $rawTa);
-                $th = $parts[0] ?? null;
-                $sem = $parts[1] ?? null;
-                $targetPeriodeId = \App\Models\PeriodeAkademik::where(function ($q) use ($th, $sem, $rawTa) {
-                    if ($th && $sem) {
-                        $q->where('tahun_ajaran', $th)->where('semester', $sem);
-                    } else {
-                        $q->where('tahun_ajaran', $rawTa);
-                    }
-                })->value('id');
-            }
+        if (! $targetPeriodeId && $hasExplicitTahunAjaran) {
+            $matchedIds = MasterDataCache::resolvePeriodeIdsFromLabel((string) $request->input('tahun_ajaran'));
+            $targetPeriodeId = $matchedIds[0] ?? null;
         }
 
         if ($targetPeriodeId) {
-            $query = PendaftaranMbkm::where('user_id', $user->id)
+            $query = PendaftaranMbkm::without(['user.mahasiswa', 'user', 'mitra'])
+                ->where('user_id', $user->id)
                 ->where('periode_akademik_id', $targetPeriodeId)
                 ->latest();
             if (! empty($with)) {
@@ -516,8 +535,14 @@ class RkmController extends Controller
             return $query->first();
         }
 
-        $queryAktif = PendaftaranMbkm::where('user_id', $user->id)
-            ->whereHas('periodeAkademik', fn ($q) => $q->where('is_aktif', true))
+        $activePeriodeId = MasterDataCache::getActivePeriodeId();
+        if ($activePeriodeId === null) {
+            return null;
+        }
+
+        $queryAktif = PendaftaranMbkm::without(['user.mahasiswa', 'user', 'mitra'])
+            ->where('user_id', $user->id)
+            ->where('periode_akademik_id', $activePeriodeId)
             ->latest();
         if (! empty($with)) {
             $queryAktif->with($with);

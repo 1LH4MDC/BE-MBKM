@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Cpl;
 use App\Models\ProgramStudi;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -12,46 +13,67 @@ class CplController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $query = Cpl::with('programStudi');
-
-        if ($request->filled('prodi')) {
-            $prodi = $request->input('prodi');
-            $query->whereHas('programStudi', function ($p) use ($prodi) {
-                $p->where('nama', $prodi)->orWhere('kode', $prodi);
-            });
-        } elseif ($request->filled('program_studi_id')) {
-            $query->where('program_studi_id', $request->input('program_studi_id'));
-        }
-
-        $query->orderBy('id', 'asc');
-
         $shouldPaginate = ($request->has('page') || $request->has('per_page') || $request->input('paginate') === 'true')
             && $request->input('paginate') !== 'false'
             && ! $request->boolean('all');
 
-        if (! $shouldPaginate) {
-            return response()->json([
-                'success' => true,
-                'data' => $query->get(),
-                'pagination' => null,
-            ]);
-        }
+        $prodi = $request->filled('prodi') ? (string) $request->input('prodi') : null;
+        $programStudiId = ($prodi === null && $request->filled('program_studi_id'))
+            ? (string) $request->input('program_studi_id')
+            : null;
+        $perPage = $shouldPaginate ? min(max((int) $request->input('per_page', 10), 1), 100) : null;
+        $page = $shouldPaginate ? max(1, (int) $request->input('page', 1)) : null;
 
-        $perPage = min(max((int) $request->input('per_page', 10), 1), 100);
-        $paginator = $query->paginate($perPage);
-
-        return response()->json([
-            'success' => true,
-            'data' => $paginator->items(),
-            'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'from' => $paginator->firstItem(),
-                'to' => $paginator->lastItem(),
-            ],
+        $suffix = MasterDataCache::suffixFromParams([
+            'prodi' => $prodi,
+            'program_studi_id' => $programStudiId,
+            'paginate' => $shouldPaginate,
+            'per_page' => $perPage,
+            'page' => $page,
         ]);
+
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_CPL,
+            $suffix,
+            function () use ($prodi, $programStudiId, $shouldPaginate, $perPage, $page) {
+                $query = Cpl::with('programStudi');
+
+                if ($prodi !== null) {
+                    $query->whereHas('programStudi', function ($p) use ($prodi) {
+                        $p->where('nama', $prodi)->orWhere('kode', $prodi);
+                    });
+                } elseif ($programStudiId !== null) {
+                    $query->where('program_studi_id', $programStudiId);
+                }
+
+                $query->orderBy('id', 'asc');
+
+                if (! $shouldPaginate) {
+                    return [
+                        'success' => true,
+                        'data' => $query->get(),
+                        'pagination' => null,
+                    ];
+                }
+
+                $paginator = $query->paginate($perPage, ['*'], 'page', $page);
+
+                return [
+                    'success' => true,
+                    'data' => $paginator->items(),
+                    'pagination' => [
+                        'current_page' => $paginator->currentPage(),
+                        'last_page' => $paginator->lastPage(),
+                        'per_page' => $paginator->perPage(),
+                        'total' => $paginator->total(),
+                        'from' => $paginator->firstItem(),
+                        'to' => $paginator->lastItem(),
+                    ],
+                ];
+            }
+        );
+
+        return response()->json($payload);
     }
 
     public function show(int $id): JsonResponse
@@ -95,6 +117,8 @@ class CplController extends Controller
             'deskripsi' => $data['deskripsi'],
         ]);
 
+        MasterDataCache::invalidateCpl();
+
         return response()->json([
             'success' => true,
             'message' => 'CPL berhasil ditambahkan.',
@@ -133,6 +157,8 @@ class CplController extends Controller
             'deskripsi' => $data['deskripsi'],
         ]);
 
+        MasterDataCache::invalidateCpl();
+
         return response()->json([
             'success' => true,
             'message' => 'CPL berhasil diperbarui.',
@@ -153,6 +179,8 @@ class CplController extends Controller
         }
 
         $cpl->delete();
+
+        MasterDataCache::invalidateCpl();
 
         return response()->json([
             'success' => true,

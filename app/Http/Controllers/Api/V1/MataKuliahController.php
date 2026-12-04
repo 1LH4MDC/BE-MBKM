@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Cpmk;
 use App\Models\MataKuliah;
 use App\Models\MkJobdesk;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -15,96 +16,117 @@ class MataKuliahController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $query = MataKuliah::with(['cpmks.cpl', 'cpls', 'jobdesks', 'programStudi']);
-
-        if ($request->filled('prodi')) {
-            $prodi = trim((string) $request->input('prodi'));
-            $prodiLower = strtolower($prodi);
-
-            if ($prodiLower === 'fakultas' || $prodiLower === 'umum') {
-                $query->whereRaw('LOWER(lingkup) IN (?, ?)', ['fakultas', 'umum']);
-            } else {
-                $query->where(function ($q) use ($prodiLower) {
-                    $q->whereRaw('LOWER(lingkup) IN (?, ?)', ['fakultas', 'umum'])
-                        ->orWhereNull('program_studi_id')
-                        ->orWhereHas('programStudi', function ($p) use ($prodiLower) {
-                            $p->whereRaw('LOWER(nama) = ?', [$prodiLower])
-                                ->orWhereRaw('LOWER(kode) = ?', [$prodiLower])
-                                ->orWhereRaw('LOWER(nama) LIKE ?', ["%{$prodiLower}%"]);
-                        });
-                });
-            }
-        } elseif ($request->filled('lingkup')) {
-            $lingkupLower = strtolower(trim((string) $request->input('lingkup')));
-            $query->whereRaw('LOWER(lingkup) = ?', [$lingkupLower]);
-        } elseif ($request->filled('program_studi_id')) {
-            $prodiId = (int) $request->input('program_studi_id');
-            $query->where(function ($q) use ($prodiId) {
-                $q->whereRaw('LOWER(lingkup) IN (?, ?)', ['fakultas', 'umum'])
-                    ->orWhereNull('program_studi_id')
-                    ->orWhere('program_studi_id', $prodiId);
-            });
-        }
-
-        $mapMk = function ($mk) {
-            return [
-                'id' => $mk->id,
-                'kode' => $mk->kode,
-                'nama_mk' => $mk->nama_mk,
-                'sks' => $mk->sks,
-                'lingkup' => $mk->lingkup,
-                'program_studi_id' => $mk->program_studi_id,
-                'program_studi' => $mk->programStudi?->nama,
-                'kompetensi' => $mk->kompetensi,
-                'cpls' => $mk->cpls->map(fn ($c) => [
-                    'id' => $c->id,
-                    'kode' => $c->kode,
-                    'deskripsi' => $c->deskripsi,
-                ]),
-                'cpmks' => $mk->cpmks->map(fn ($c) => [
-                    'id' => $c->id,
-                    'kode' => $c->kode,
-                    'deskripsi' => $c->deskripsi,
-                    'cpl_kode' => $c->cpl?->kode,
-                    'cpl_id' => $c->cpl_id,
-                ]),
-                'jobdesks' => $mk->jobdesks->map(fn ($j) => [
-                    'id' => $j->id,
-                    'urutan' => $j->urutan,
-                    'deskripsi' => $j->deskripsi,
-                ]),
-            ];
-        };
-
-        $query->orderBy('id', 'asc');
-
         $shouldPaginate = ($request->has('page') || $request->has('per_page') || $request->input('paginate') === 'true')
             && $request->input('paginate') !== 'false'
             && ! $request->boolean('all');
 
-        if (! $shouldPaginate) {
-            return response()->json([
-                'success' => true,
-                'data' => $query->get()->map($mapMk),
-                'pagination' => null,
-            ]);
-        }
+        $prodiLower = $request->filled('prodi') ? strtolower(trim((string) $request->input('prodi'))) : null;
+        $lingkupLower = ($prodiLower === null && $request->filled('lingkup'))
+            ? strtolower(trim((string) $request->input('lingkup')))
+            : null;
+        $prodiId = ($prodiLower === null && $lingkupLower === null && $request->filled('program_studi_id'))
+            ? (int) $request->input('program_studi_id')
+            : null;
+        $perPage = $shouldPaginate ? min(max((int) $request->input('per_page', 10), 1), 100) : null;
+        $page = $shouldPaginate ? max(1, (int) $request->input('page', 1)) : null;
 
-        $perPage = min(max((int) $request->input('per_page', 10), 1), 100);
-        $paginator = $query->paginate($perPage);
-
-        return response()->json([
-            'success' => true,
-            'data' => collect($paginator->items())->map($mapMk),
-            'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'from' => $paginator->firstItem(),
-                'to' => $paginator->lastItem(),
-            ],
+        $suffix = MasterDataCache::suffixFromParams([
+            'prodi' => $prodiLower,
+            'lingkup' => $lingkupLower,
+            'program_studi_id' => $prodiId,
+            'paginate' => $shouldPaginate,
+            'per_page' => $perPage,
+            'page' => $page,
         ]);
+
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_MATA_KULIAH,
+            $suffix,
+            function () use ($prodiLower, $lingkupLower, $prodiId, $shouldPaginate, $perPage, $page) {
+                $query = MataKuliah::with(['cpmks.cpl', 'cpls', 'jobdesks', 'programStudi']);
+
+                if ($prodiLower !== null) {
+                    if ($prodiLower === 'fakultas' || $prodiLower === 'umum') {
+                        $query->whereRaw('LOWER(lingkup) IN (?, ?)', ['fakultas', 'umum']);
+                    } else {
+                        $query->where(function ($q) use ($prodiLower) {
+                            $q->whereRaw('LOWER(lingkup) IN (?, ?)', ['fakultas', 'umum'])
+                                ->orWhereNull('program_studi_id')
+                                ->orWhereHas('programStudi', function ($p) use ($prodiLower) {
+                                    $p->whereRaw('LOWER(nama) = ?', [$prodiLower])
+                                        ->orWhereRaw('LOWER(kode) = ?', [$prodiLower])
+                                        ->orWhereRaw('LOWER(nama) LIKE ?', ["%{$prodiLower}%"]);
+                                });
+                        });
+                    }
+                } elseif ($lingkupLower !== null) {
+                    $query->whereRaw('LOWER(lingkup) = ?', [$lingkupLower]);
+                } elseif ($prodiId !== null) {
+                    $query->where(function ($q) use ($prodiId) {
+                        $q->whereRaw('LOWER(lingkup) IN (?, ?)', ['fakultas', 'umum'])
+                            ->orWhereNull('program_studi_id')
+                            ->orWhere('program_studi_id', $prodiId);
+                    });
+                }
+
+                $mapMk = function ($mk) {
+                    return [
+                        'id' => $mk->id,
+                        'kode' => $mk->kode,
+                        'nama_mk' => $mk->nama_mk,
+                        'sks' => $mk->sks,
+                        'lingkup' => $mk->lingkup,
+                        'program_studi_id' => $mk->program_studi_id,
+                        'program_studi' => $mk->programStudi?->nama,
+                        'kompetensi' => $mk->kompetensi,
+                        'cpls' => $mk->cpls->map(fn ($c) => [
+                            'id' => $c->id,
+                            'kode' => $c->kode,
+                            'deskripsi' => $c->deskripsi,
+                        ]),
+                        'cpmks' => $mk->cpmks->map(fn ($c) => [
+                            'id' => $c->id,
+                            'kode' => $c->kode,
+                            'deskripsi' => $c->deskripsi,
+                            'cpl_kode' => $c->cpl?->kode,
+                            'cpl_id' => $c->cpl_id,
+                        ]),
+                        'jobdesks' => $mk->jobdesks->map(fn ($j) => [
+                            'id' => $j->id,
+                            'urutan' => $j->urutan,
+                            'deskripsi' => $j->deskripsi,
+                        ]),
+                    ];
+                };
+
+                $query->orderBy('id', 'asc');
+
+                if (! $shouldPaginate) {
+                    return [
+                        'success' => true,
+                        'data' => $query->get()->map($mapMk),
+                        'pagination' => null,
+                    ];
+                }
+
+                $paginator = $query->paginate($perPage, ['*'], 'page', $page);
+
+                return [
+                    'success' => true,
+                    'data' => collect($paginator->items())->map($mapMk),
+                    'pagination' => [
+                        'current_page' => $paginator->currentPage(),
+                        'last_page' => $paginator->lastPage(),
+                        'per_page' => $paginator->perPage(),
+                        'total' => $paginator->total(),
+                        'from' => $paginator->firstItem(),
+                        'to' => $paginator->lastItem(),
+                    ],
+                ];
+            }
+        );
+
+        return response()->json($payload);
     }
 
     public function show(int $id): JsonResponse
@@ -165,7 +187,7 @@ class MataKuliahController extends Controller
             'cpls.*.cpmk_deskripsi.required' => 'Deskripsi CPMK wajib diisi untuk setiap CPL yang dipilih.',
         ]);
 
-        return DB::transaction(function () use ($data) {
+        $response = DB::transaction(function () use ($data) {
             $mk = MataKuliah::create([
                 'program_studi_id' => $data['program_studi_id'] ?? null,
                 'kode' => strtoupper(trim($data['kode'])),
@@ -206,6 +228,10 @@ class MataKuliahController extends Controller
                 'data' => $mk->load(['cpmks.cpl', 'cpls', 'jobdesks']),
             ], 201);
         });
+
+        MasterDataCache::invalidateMataKuliah();
+
+        return $response;
     }
 
     public function update(int $id, Request $request): JsonResponse
@@ -229,7 +255,7 @@ class MataKuliahController extends Controller
             'jobdesks.*' => ['string'],
         ]);
 
-        return DB::transaction(function () use ($mk, $data) {
+        $response = DB::transaction(function () use ($mk, $data) {
             $mk->update([
                 'program_studi_id' => array_key_exists('program_studi_id', $data) ? $data['program_studi_id'] : $mk->program_studi_id,
                 'kode' => strtoupper(trim($data['kode'])),
@@ -272,6 +298,10 @@ class MataKuliahController extends Controller
                 'data' => $mk->load(['cpmks.cpl', 'cpls', 'jobdesks']),
             ]);
         });
+
+        MasterDataCache::invalidateMataKuliah();
+
+        return $response;
     }
 
     public function destroy(int $id): JsonResponse
@@ -287,6 +317,8 @@ class MataKuliahController extends Controller
         }
 
         $mk->delete();
+
+        MasterDataCache::invalidateMataKuliah();
 
         return response()->json([
             'success' => true,

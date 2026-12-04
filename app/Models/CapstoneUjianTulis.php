@@ -14,6 +14,7 @@ class CapstoneUjianTulis extends Model
         'nilai',
         'tanggal_ujian',
         'catatan',
+        'role_penempatan',
         'diinput_oleh',
         'ditempatkan_oleh',
         'ditempatkan_at',
@@ -45,5 +46,18 @@ class CapstoneUjianTulis extends Model
     public function getMitraPenempatanIdAttribute(): ?int
     {
         return $this->pendaftaranMbkm?->mitra_id ? (int) $this->pendaftaranMbkm->mitra_id : null;
+    }
+
+    public function getRolePenempatanAttribute($value = null): ?string
+    {
+        if (! empty($value)) {
+            return $value;
+        }
+
+        if ($this->ditempatkan_at !== null && $this->relationLoaded('pendaftaranMbkm')) {
+            return $this->pendaftaranMbkm?->getRawOriginal('posisi_magang') ?: null;
+        }
+
+        return null;
     }
 }

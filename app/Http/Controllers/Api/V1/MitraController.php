@@ -5,11 +5,12 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Mitra;
 use App\Services\PdfDocumentService;
+use App\Support\MasterDataCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\Response;
 
 class MitraController extends Controller
 {
@@ -19,49 +20,71 @@ class MitraController extends Controller
 
     public function index(Request $request): JsonResponse
     {
-        $query = Mitra::query();
-
-        if ($request->filled('search')) {
-            $search = $request->input('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('nama', 'like', "%{$search}%")
-                    ->orWhere('nomor_pks', 'like', "%{$search}%")
-                    ->orWhere('alamat', 'like', "%{$search}%")
-                    ->orWhere('kontak', 'like', "%{$search}%")
-                    ->orWhere('email', 'like', "%{$search}%")
-                    ->orWhere('deskripsi', 'like', "%{$search}%");
-            });
-        }
-
-        $query->orderBy('nama', 'asc');
-
         $shouldPaginate = ($request->has('page') || $request->has('per_page') || $request->input('paginate') === 'true')
             && $request->input('paginate') !== 'false'
             && ! $request->boolean('all');
 
-        if (! $shouldPaginate) {
-            return response()->json([
+        $perPage = $shouldPaginate ? min(max((int) $request->input('per_page', 10), 1), 100) : null;
+        $page = $shouldPaginate ? max(1, (int) $request->input('page', 1)) : null;
+
+        $buildPayload = function () use ($request, $shouldPaginate, $perPage, $page): array {
+            $query = Mitra::query();
+
+            if ($request->filled('search')) {
+                $search = $request->input('search');
+                $query->where(function ($q) use ($search) {
+                    $q->where('nama', 'like', "%{$search}%")
+                        ->orWhere('nomor_pks', 'like', "%{$search}%")
+                        ->orWhere('alamat', 'like', "%{$search}%")
+                        ->orWhere('kontak', 'like', "%{$search}%")
+                        ->orWhere('email', 'like', "%{$search}%")
+                        ->orWhere('deskripsi', 'like', "%{$search}%");
+                });
+            }
+
+            $query->orderBy('nama', 'asc');
+
+            if (! $shouldPaginate) {
+                return [
+                    'success' => true,
+                    'data' => $query->get()->map(fn (Mitra $m) => $this->formatMitra($m)),
+                    'pagination' => null,
+                ];
+            }
+
+            $paginator = $query->paginate($perPage, ['*'], 'page', $page);
+
+            return [
                 'success' => true,
-                'data' => $query->get()->map(fn (Mitra $m) => $this->formatMitra($m)),
-                'pagination' => null,
-            ]);
+                'data' => collect($paginator->items())->map(fn (Mitra $m) => $this->formatMitra($m)),
+                'pagination' => [
+                    'current_page' => $paginator->currentPage(),
+                    'last_page' => $paginator->lastPage(),
+                    'per_page' => $paginator->perPage(),
+                    'total' => $paginator->total(),
+                    'from' => $paginator->firstItem(),
+                    'to' => $paginator->lastItem(),
+                ],
+            ];
+        };
+
+        if ($request->filled('search')) {
+            return response()->json($buildPayload());
         }
 
-        $perPage = min(max((int) $request->input('per_page', 10), 1), 100);
-        $paginator = $query->paginate($perPage);
-
-        return response()->json([
-            'success' => true,
-            'data' => collect($paginator->items())->map(fn (Mitra $m) => $this->formatMitra($m)),
-            'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'from' => $paginator->firstItem(),
-                'to' => $paginator->lastItem(),
-            ],
+        $suffix = MasterDataCache::suffixFromParams([
+            'paginate' => $shouldPaginate,
+            'per_page' => $perPage,
+            'page' => $page,
         ]);
+
+        $payload = MasterDataCache::rememberArray(
+            MasterDataCache::DOMAIN_MITRA,
+            $suffix,
+            $buildPayload
+        );
+
+        return response()->json($payload);
     }
 
     public function show(int $id): JsonResponse
@@ -87,6 +110,8 @@ class MitraController extends Controller
 
         $mitra = Mitra::create($data);
 
+        MasterDataCache::invalidateMitra();
+
         return response()->json([
             'success' => true,
             'message' => 'Data mitra berhasil ditambahkan.',
@@ -101,6 +126,8 @@ class MitraController extends Controller
         $data = $this->applyFiles($request, $request->validate($this->rules($request, partial: true)));
 
         $mitra->update($data);
+
+        MasterDataCache::invalidateMitra();
 
         return response()->json([
             'success' => true,
@@ -123,6 +150,8 @@ class MitraController extends Controller
 
         $mitra->delete();
 
+        MasterDataCache::invalidateMitra();
+
         return response()->json([
             'success' => true,
             'message' => 'Data mitra berhasil dihapus.',
@@ -140,9 +169,13 @@ class MitraController extends Controller
 
         $relativePath = $mitra->file_pks ? ltrim(preg_replace('#^/storage/#', '', $mitra->file_pks), '/') : null;
         if ($relativePath && Storage::disk('public')->exists($relativePath)) {
-            $content = Storage::disk('public')->get($relativePath);
+            $disposition = $mode === 'download' ? 'attachment' : 'inline';
 
-            return $this->pdfService->streamPdfContent($content, $safeName, $mode);
+            return response()->file(Storage::disk('public')->path($relativePath), [
+                'Content-Type' => 'application/pdf',
+                'Content-Disposition' => "{$disposition}; filename=\"{$safeName}\"",
+                'Cache-Control' => 'no-cache, private',
+            ])->setPrivate();
         }
 
         $content = $this->pdfService->generateDummyPdf(
